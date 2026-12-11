@@ -8,13 +8,11 @@ using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Relics;
 using MegaCrit.Sts2.Core.Factories;
-using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
-using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Transport;
 using MegaCrit.Sts2.Core.Rewards;
@@ -22,8 +20,6 @@ using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves.Runs;
 using StS2AP.Data;
-using StS2AP.Domain;
-using StS2AP.DomainAdapters;
 using StS2AP.Extensions;
 using StS2AP.Patches;
 using StS2AP.UI;
@@ -391,11 +387,11 @@ public static partial class ApMirroredRewardDispatcher
 
                 spec.CardCanReroll = existing!.CanReroll;
                 ApNativeCardReward reward = existing as ApNativeCardReward
-                    ?? RestoreCardReward(MirroredRewardAdapter.Origin(spec),
-                        MirroredRewardAdapter.CardConfiguration(spec), player, existing.Cards);
+                    ?? RestoreCardReward(RewardOrigin.From(spec),
+                        CardRewardConfiguration.Decode(spec), player, existing.Cards);
                 spec.MaterializationStrategyId = reward.MaterializationStrategyId;
                 spec.CardHasBeenRevealed = reward.HasBeenRevealed;
-                reward.Configure(MirroredRewardAdapter.Origin(spec), MirroredRewardAdapter.CardConfiguration(spec));
+                reward.Configure(RewardOrigin.From(spec), CardRewardConfiguration.Decode(spec));
                 ArchipelagoClient.Progress.CardAssignments[itemIndex] = reward;
 
                 ReplicaCardAssignments[(player.NetId, itemIndex)] = reward;
@@ -419,11 +415,11 @@ public static partial class ApMirroredRewardDispatcher
                 IReadOnlyList<RelicModel> choices = ArchipelagoClient.Progress.GetOrAssignRelicChoices(
                     itemIndex,
                     player,
-                    RelicSightChoices.AssignmentChoiceCount);
+                    RelicRewardChoices.ChoiceCount(player));
                 if (choices.Count == 0)
                     throw new InvalidOperationException($"Could not assign relic reward {itemIndex}.");
-                // The entry carries one relic. A Relic Sight bonus's other choices stay in the
-                // saved assignment, which only singleplayer gives more than one.
+                // The entry carries one relic. A relic choice's other relics stay in the saved
+                // assignment, which only singleplayer gives more than one.
                 spec.SerializedModels.Add(SerializeRelic(choices[0]));
                 break;
             }
@@ -488,7 +484,7 @@ public static partial class ApMirroredRewardDispatcher
         {
             if (spec == null || spec.OwnerNetId != menu.OwnerNetId || spec.ApSlotId != menu.ApSlotId)
                 throw new InvalidOperationException("AP reward-menu entry had mismatched ownership.");
-            return MirroredRewardAdapter.Decode(spec, AncientRelicPool.ChoiceCount);
+            return MirroredReward.Decode(spec, AncientRelicPool.ChoiceCount);
         }).ToArray());
     }
 
@@ -510,13 +506,17 @@ public static partial class ApMirroredRewardDispatcher
         return new RewardsSet(owner).WithCustomRewards(rewards);
     }
 
-    private static Reward BuildNativeReward(MirroredReward spec, Player owner) => spec.Match<Reward>(
-        card => BuildCardReward(spec.Origin, card, owner),
-        potion => new ApNativePotionReward(LoadPotionAssignment(spec.Origin, potion), owner, spec.Origin),
-        relic => BuildStandardRelicReward(spec.Origin, relic, owner),
-        choices => BuildAncientReward(spec.Origin, choices, owner),
-        reason => new ApUnavailableReward(spec.Origin.ItemName, reason, owner, spec.Origin),
-        bonus => BuildBonusReward(spec.Origin, bonus, owner));
+    private static Reward BuildNativeReward(MirroredReward spec, Player owner) => spec.Shape switch
+    {
+        CardRewardData card => BuildCardReward(spec.Origin, card, owner),
+        PotionRewardData potion =>
+            new ApNativePotionReward(LoadPotionAssignment(spec.Origin, potion), owner, spec.Origin),
+        MirroredRewardShape.Relic relic => BuildStandardRelicReward(spec.Origin, relic.Model, owner),
+        MirroredRewardShape.AncientChoice ancient => BuildAncientReward(spec.Origin, ancient.Models, owner),
+        MirroredRewardShape.Unavailable unavailable =>
+            new ApUnavailableReward(spec.Origin.ItemName, unavailable.Reason, owner, spec.Origin),
+        MirroredRewardShape.Bonus bonus => BuildBonusReward(spec.Origin, bonus.Model, owner),
+    };
 
     private static Reward BuildCardReward(RewardOrigin origin, CardRewardData card, Player player)
     {
@@ -594,7 +594,7 @@ public static partial class ApMirroredRewardDispatcher
             ApMirroredRewardKind.Relic
         );
 
-        IReadOnlyList<RelicModel> others = RelicSightChoices.OtherAssignedChoices(origin.ReceivedItemIndex, relic);
+        IReadOnlyList<RelicModel> others = RelicRewardChoices.OtherAssignedChoices(origin.ReceivedItemIndex, relic);
         if (others.Count == 0)
             return first;
         var children = new List<Reward> { first };
@@ -663,7 +663,7 @@ public static partial class ApMirroredRewardDispatcher
     {
         if (player.RunState is not RunState runState)
             throw new InvalidOperationException("AP reward generation requires a native run state.");
-        CardRewardConfiguration configuration = MirroredRewardAdapter.CardConfiguration(spec);
+        CardRewardConfiguration configuration = CardRewardConfiguration.Decode(spec);
         Rng rng = strictChain
             ? CreateStrictCardRng(spec, player)
             : CreateApRewardRng(spec, player, "card");
@@ -725,7 +725,7 @@ public static partial class ApMirroredRewardDispatcher
         Player player,
         IReadOnlyList<CardModel> cards)
     {
-        var restored = MirroredRewardAdapter.DecodeSavedCardAssignment(
+        var restored = MirroredReward.DecodeSavedCardAssignment(
             itemIndex, assignment, player.NetId);
         ApNativeCardReward reward = RestoreCardReward(
             restored.Origin, restored.Card.Configuration, player, cards);
@@ -993,8 +993,8 @@ public static partial class ApMirroredRewardDispatcher
     internal interface IApNativeReward
     {
         bool CanClaim(out string reason);
-        bool HasOriginText { get; }
-        bool UseAncientStyle { get; }
+        bool HasOriginText => true;
+        bool UseAncientStyle => false;
     }
 
     private sealed class ApNativeGoldReward(ApGoldClaim claim, Player player)
@@ -1002,7 +1002,6 @@ public static partial class ApMirroredRewardDispatcher
     {
         public bool CanClaim(out string reason) => MultiplayerSupport.CanClaimGold(out reason);
         public bool HasOriginText => false;
-        public bool UseAncientStyle => false;
 
         protected override async Task<bool> OnSelect()
         {
@@ -1013,7 +1012,7 @@ public static partial class ApMirroredRewardDispatcher
                 ApGrantDispatcher.CommitGoldClaim(claim);
 
             // The single gain above already fired "after gaining gold" once. Fire it again for each
-            // further Combat, Elite or Boss Gold item, so Dragon Fruit counts them separately.
+            // further Combat, Elite, Chest or Boss Gold item, so Dragon Fruit counts them separately.
             // Every replica selects this reward from the same published menu, so all of them do
             // this. Nothing more fires when no gold arrived, for example with Ectoplasm.
             if (applied && Player.Gold > goldBefore)
@@ -1047,7 +1046,6 @@ public static partial class ApMirroredRewardDispatcher
 
         public bool CanClaim(out string reason) =>
             MultiplayerSupport.CanClaimReceivedReward(_kind, out reason);
-        public bool HasOriginText => true;
         public bool UseAncientStyle => _kind == ApMirroredRewardKind.Ancient;
 
         protected override async Task<bool> OnSelect()
@@ -1060,7 +1058,7 @@ public static partial class ApMirroredRewardDispatcher
                 RelicReceiptMultiplayer.ConsumeMenu(Player, _itemIndex);
                 // Before CommitDiscreteReward drops the assignment that lists the other choices.
                 if (LocalContext.IsMe(Player))
-                    RelicSightChoices.ReturnUnpickedAssignment(Player, _itemIndex, Relic!);
+                    RelicRewardChoices.ReturnUnpickedAssignment(Player, _itemIndex, Relic!);
             }
             if (applied && LocalContext.IsMe(Player))
                 CommitDiscreteReward(_itemIndex, _kind);
@@ -1089,8 +1087,6 @@ public static partial class ApMirroredRewardDispatcher
 
         public bool CanClaim(out string reason) =>
             MultiplayerSupport.CanClaimReceivedReward(ApMirroredRewardKind.Potion, out reason);
-        public bool HasOriginText => true;
-        public bool UseAncientStyle => false;
 
         protected override async Task<bool> OnSelect()
         {
@@ -1191,8 +1187,6 @@ public static partial class ApMirroredRewardDispatcher
                     && entry.Value is ApNativeCardReward { HasBeenRevealed: true } other
                     && other.CanOfferDiscard);
 
-        public bool HasOriginText => true;
-        public bool UseAncientStyle => false;
 
         protected override async Task PrepareCards()
         {
@@ -1233,7 +1227,7 @@ public static partial class ApMirroredRewardDispatcher
                 _cards.Clear();
                 _cards.AddRange(preparedCards);
 
-                Configure(_origin, MirroredRewardAdapter.CardConfiguration(spec));
+                Configure(_origin, CardRewardConfiguration.Decode(spec));
                 PublishRevealedAssignment();
                 // Replicas generate offers independently and the native checksum catches a mismatch.
                 // Listing the cards lets two players' logs show which offer it was.
@@ -1357,8 +1351,6 @@ public static partial class ApMirroredRewardDispatcher
             return false;
         }
 
-        public bool HasOriginText => true;
-        public bool UseAncientStyle => false;
 
         public override void Populate() { }
         protected override Task<bool> OnSelect() => Task.FromResult(false);
